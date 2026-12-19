@@ -7,4 +7,4 @@ Use a Windows PC with Python 3.10+ on PATH and the existing sibling Code/smartbe
 3. Upload the PlatformIO environment esp32cam-lan to the camera. Repeat the upload after changing camera settings, host or ports.
 4. Open http://LAN_HOST:WEB_PORT using the configured values. Press Ctrl+C in the launcher to stop both services.
 
-LAN dashboard data lives in lan-data. The initial admin password applies when this database is created. PlatformIO uses esp32cam-lan by default. Select esp32cam explicitly to build or upload the Cloudflare firmware.
+LAN dashboard data lives in lan-data. The initial admin password applies when this database is created. PlatformIO uses esp32cam (Cloudflare) by default. For LAN, select PlatformIO → Project Tasks → esp32cam-lan → General → Upload.

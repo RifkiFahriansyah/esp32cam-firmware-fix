@@ -1,7 +1,5 @@
 
 #include <Arduino.h>
-#include <memory>
-#include <new>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
@@ -15,6 +13,8 @@
 
 #include "freertos/FreeRTOS.h"
 #include "freertos/timers.h"
+#include "freertos/semphr.h"
+
 // ==========================================
 // KONFIGURASI WIFI
 // ==========================================
@@ -64,11 +64,16 @@ const unsigned long JEDA_DEBOUNCE = 50;
 // KONFIGURASI STREAMING DAN HEARTBEAT
 // ==========================================
 
-const unsigned long JEDA_FRAME_US = 1000000UL / 30;
+#ifdef SMARTBELL_LAN
+constexpr unsigned int TARGET_STREAM_FPS = 30;
+#else
+constexpr unsigned int TARGET_STREAM_FPS = 2;
+#endif
+constexpr unsigned long JEDA_FRAME_US = 1000000UL / TARGET_STREAM_FPS;
 const unsigned long JEDA_RECONNECT = 5000;
 const unsigned long JEDA_PING = 15000;
 const unsigned long TIMEOUT_PONG = 10000;
-const unsigned long JEDA_HEARTBEAT = 3000;
+const unsigned long JEDA_HEARTBEAT = 30000;
 
 const size_t MAX_FRAME_SIZE = 262144;
 
@@ -76,9 +81,10 @@ const size_t MAX_FRAME_SIZE = 262144;
 // VARIABEL GLOBAL
 // ==========================================
 
-QueueHandle_t jpegQueue = nullptr;
+unsigned long waktuFrame = 0;
 unsigned long waktuReconnect = 0;
 unsigned long waktuPing = 0;
+unsigned long waktuHeartbeat = 0;
 unsigned long waktuDebounce = 0;
 
 unsigned long jumlahFrame = 0;
@@ -92,6 +98,15 @@ bool liveTerhubung = false;
 bool menungguPong = false;
 
 CameraClient client;
+struct Photo
+{
+    uint8_t *data;
+    size_t size;
+};
+
+SemaphoreHandle_t photoRequests = nullptr;
+QueueHandle_t photoUploads = nullptr;
+bool photosReady = false;
 
 TimerHandle_t timerBuzzer = nullptr;
 
@@ -128,13 +143,13 @@ bool inisialisasiKamera()
 
     config.xclk_freq_hz = 20000000;
 
-    config.pixel_format = PIXFORMAT_JPEG;
+    config.pixel_format = PIXFORMAT_RGB565;
     config.frame_size = FRAMESIZE_QVGA;
 
     config.jpeg_quality = 12;
-    config.fb_count = psramFound() ? 2 : 1;
+    config.fb_count = 1;
 
-    config.grab_mode = config.fb_count > 1 ? CAMERA_GRAB_LATEST : CAMERA_GRAB_WHEN_EMPTY;
+    config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
 
     config.fb_location = psramFound()
         ? CAMERA_FB_IN_PSRAM
@@ -150,16 +165,6 @@ bool inisialisasiKamera()
 
     esp_err_t hasil = esp_camera_init(&config);
 
-    if (hasil == ESP_ERR_NOT_SUPPORTED)
-    {
-        Serial.println("[CAMERA] Native JPEG unsupported; retrying RGB565.");
-        if (esp_camera_sensor_get()) esp_camera_deinit();
-        config.pixel_format = PIXFORMAT_RGB565;
-        config.fb_count = 1;
-        config.grab_mode = CAMERA_GRAB_WHEN_EMPTY;
-        hasil = esp_camera_init(&config);
-    }
-
     if (hasil != ESP_OK)
     {
         Serial.printf(
@@ -172,7 +177,7 @@ bool inisialisasiKamera()
 
     Serial.println("[CAMERA] Kamera berhasil!");
     Serial.println("[CAMERA] Resolusi: 320 x 240");
-    Serial.println(config.pixel_format == PIXFORMAT_JPEG ? "[CAMERA] Format: JPEG" : "[CAMERA] Format: RGB565 -> JPEG");
+    Serial.println("[CAMERA] Format: RGB565");
 
     return true;
 }
@@ -449,7 +454,7 @@ bool hubungkanWebSocket()
     Serial.println("[WSS] Menghubungkan ke server...");
 
     Serial.printf(
-        "[WSS] URL: %s:%d%s\n",
+        "[WS] Server: %s:%d%s\n",
         HOST, PORT,
         PATH
     );
@@ -478,7 +483,7 @@ bool hubungkanWebSocket()
         Serial.println("[TLS] Koneksi gagal");
         Serial.println(pesanError);
 #else
-        Serial.println("[WS] Connection failed");
+        Serial.println("[WS] Koneksi gagal");
 #endif
 
         tutupWebSocket();
@@ -487,7 +492,7 @@ bool hubungkanWebSocket()
     }
 
     Serial.printf(
-        "[WS] Berhasil dalam %lu ms\n",
+        "[TLS] Berhasil dalam %lu ms\n",
         millis() - mulai
     );
 
@@ -512,8 +517,10 @@ bool hubungkanWebSocket()
 
     request += "Host: ";
     request += HOST;
+#ifdef SMARTBELL_LAN
     request += ":";
     request += String(PORT);
+#endif
     request += "\r\n";
 
     request += "Upgrade: websocket\r\n";
@@ -653,6 +660,7 @@ bool hubungkanWebSocket()
     liveTerhubung = true;
 
     jumlahFrame = 0;
+    waktuFrame = micros();
     waktuPing = millis();
 
     Serial.println("[WSS] Handshake valid!");
@@ -1010,61 +1018,57 @@ void jalankanPing()
 }
 
 // ==========================================
-// MENGIRIM FRAME LIVE STREAMING
+// CAPTURE DAN KONVERSI JPEG
 // ==========================================
 
-// Queue entries own their JPEG bytes independently of the camera driver.
-struct CapturedJpeg
+bool ambilJPEG(
+    uint8_t **jpegBuffer,
+    size_t *jpegLength
+)
 {
-    uint8_t *data = nullptr;
-    size_t size = 0;
-    ~CapturedJpeg() { free(data); }
-};
+    *jpegBuffer = nullptr;
+    *jpegLength = 0;
 
-void captureTask(void *)
-{
-    for (;;)
+    camera_fb_t *foto = esp_camera_fb_get();
+
+    if (!foto)
     {
-        const unsigned long started = micros();
-        camera_fb_t *frame = esp_camera_fb_get();
-        if (frame)
-        {
-            std::unique_ptr<CapturedJpeg> jpeg(new (std::nothrow) CapturedJpeg);
-            if (jpeg && frame->format == PIXFORMAT_JPEG && frame->len <= MAX_FRAME_SIZE)
-            {
-                jpeg->data = static_cast<uint8_t *>(malloc(frame->len));
-                if (jpeg->data)
-                {
-                    memcpy(jpeg->data, frame->buf, frame->len);
-                    jpeg->size = frame->len;
-                }
-            }
-            else if (jpeg && frame->format != PIXFORMAT_JPEG)
-            {
-                if (!frame2jpg(frame, 80, &jpeg->data, &jpeg->size)) jpeg->size = 0;
-            }
-            esp_camera_fb_return(frame);
+        Serial.println("[CAMERA] Capture gagal");
 
-            if (jpeg && jpeg->data && jpeg->size && jpeg->size <= MAX_FRAME_SIZE)
-            {
-                // Only this task writes the queue. Consumers take ownership on receive.
-                CapturedJpeg *old = nullptr;
-                if (xQueueReceive(jpegQueue, &old, 0) == pdTRUE) delete old;
-                CapturedJpeg *next = jpeg.release();
-                if (xQueueSend(jpegQueue, &next, 0) != pdTRUE) delete next;
-            }
-        }
-        const unsigned long elapsed = micros() - started;
-        delay(elapsed < JEDA_FRAME_US ? (JEDA_FRAME_US - elapsed + 999) / 1000 : 1);
+        return false;
     }
+
+    bool berhasil = frame2jpg(
+        foto,
+        80,
+        jpegBuffer,
+        jpegLength
+    );
+
+    esp_camera_fb_return(foto);
+
+    if (
+        !berhasil ||
+        *jpegBuffer == nullptr ||
+        *jpegLength == 0
+    )
+    {
+        free(*jpegBuffer);
+
+        *jpegBuffer = nullptr;
+        *jpegLength = 0;
+
+        Serial.println("[CAMERA] Konversi gagal");
+
+        return false;
+    }
+
+    return true;
 }
 
-std::unique_ptr<CapturedJpeg> takeJpeg(TickType_t timeout)
-{
-    CapturedJpeg *frame = nullptr;
-    xQueueReceive(jpegQueue, &frame, timeout);
-    return std::unique_ptr<CapturedJpeg>(frame);
-}
+// ==========================================
+// MENGIRIM FRAME LIVE STREAMING
+// ==========================================
 
 void kirimFrameLive()
 {
@@ -1073,12 +1077,32 @@ void kirimFrameLive()
         return;
     }
 
-    auto foto = takeJpeg(0);
-    if (!foto) return;
+    uint8_t *jpegBuffer = nullptr;
+    size_t jpegLength = 0;
 
-    const size_t jpegLength = foto->size;
+    if (!ambilJPEG(&jpegBuffer, &jpegLength))
+    {
+        return;
+    }
+
+    if (jpegLength > MAX_FRAME_SIZE)
+    {
+        Serial.println("[LIVE] Frame terlalu besar");
+
+        free(jpegBuffer);
+
+        return;
+    }
+
     unsigned long mulai = millis();
-    bool berhasil = kirimWebSocketFrame(0x02, foto->data, jpegLength);
+
+    bool berhasil = kirimWebSocketFrame(
+        0x02,
+        jpegBuffer,
+        jpegLength
+    );
+
+    free(jpegBuffer);
 
     if (!berhasil)
     {
@@ -1090,7 +1114,6 @@ void kirimFrameLive()
     }
 
     jumlahFrame++;
-    if (jumlahFrame % 30 != 0) return;
 
     Serial.printf(
         "[LIVE] Frame #%lu | JPEG: %u bytes | "
@@ -1147,7 +1170,12 @@ void jalankanLiveStreaming()
         return;
     }
 
-    kirimFrameLive();
+    if (micros() - waktuFrame >= JEDA_FRAME_US)
+    {
+        waktuFrame = micros();
+
+        kirimFrameLive();
+    }
 }
 
 // ==========================================
@@ -1243,15 +1271,25 @@ bool kirimFoto(
 // CAPTURE FOTO SAAT BUTTON DITEKAN
 // ==========================================
 
-void jepretFoto()
+void photoTask(void *)
 {
-    auto foto = takeJpeg(pdMS_TO_TICKS(1000));
-    if (!foto)
+    for (;;)
     {
-        Serial.println("[CAPTURE] Kamera gagal menjepret");
-        return;
+        xSemaphoreTake(photoRequests, portMAX_DELAY);
+        Photo photo{};
+        // The single camera framebuffer is returned after encoding in ambilJPEG.
+        if (!ambilJPEG(&photo.data, &photo.size))
+        {
+            Serial.println("[CAPTURE] Kamera gagal menjepret");
+            continue;
+        }
+
+        if (xQueueSend(photoUploads, &photo, 0) != pdTRUE)
+        {
+            free(photo.data);
+            Serial.println("[CAPTURE] Antrean upload penuh");
+        }
     }
-    kirimFoto(foto->data, foto->size);
 }
 
 // ==========================================
@@ -1327,15 +1365,6 @@ void kirimHeartbeat()
     heartbeatClient.stop();
 }
 
-void heartbeatTask(void *)
-{
-    for (;;)
-    {
-        kirimHeartbeat();
-        vTaskDelay(pdMS_TO_TICKS(JEDA_HEARTBEAT));
-    }
-}
-
 // ==========================================
 // MEMBACA PUSH BUTTON
 // ==========================================
@@ -1372,9 +1401,10 @@ void bacaButton()
                 nyalakanBuzzer();
 
                 // Capture dan upload foto.
-                if (kameraSiap)
+                if (photosReady)
                 {
-                    jepretFoto();
+                    if (xSemaphoreGive(photoRequests) != pdTRUE)
+                        Serial.println("[CAPTURE] Antrean tombol penuh");
                 }
                 else
                 {
@@ -1397,13 +1427,40 @@ void bacaButton()
 // SETUP
 // ==========================================
 
-void streamTask(void *)
+void networkTask(void *)
 {
-    if (WiFi.status() == WL_CONNECTED) hubungkanWebSocket();
+    // Menghubungkan ke WiFi.
+    hubungkanWiFi();
+
+    if (WiFi.status() == WL_CONNECTED)
+    {
+        // Heartbeat pertama.
+        kirimHeartbeat();
+
+        // Memulai live streaming.
+        if (kameraSiap)
+        {
+            hubungkanWebSocket();
+        }
+    }
+
+    waktuHeartbeat = millis();
     waktuReconnect = millis();
+
     for (;;)
     {
-        jalankanLiveStreaming();
+        Photo photo{};
+        if (photoUploads && xQueueReceive(photoUploads, &photo, 0) == pdTRUE)
+        {
+            kirimFoto(photo.data, photo.size);
+            free(photo.data);
+        }
+        if (kameraSiap) jalankanLiveStreaming();
+        if (millis() - waktuHeartbeat >= JEDA_HEARTBEAT)
+        {
+            waktuHeartbeat = millis();
+            kirimHeartbeat();
+        }
         delay(1);
     }
 }
@@ -1454,27 +1511,17 @@ void setup()
         Serial.println("[CAMERA] Kamera gagal diinisialisasi");
     }
 
-    // Menghubungkan ke WiFi.
-    hubungkanWiFi();
-
-    if (kameraSiap)
+    photoUploads = xQueueCreate(2, sizeof(Photo));
+    photoRequests = xSemaphoreCreateCounting(2, 0);
+    if (xTaskCreate(networkTask, "smartbell-net", 12288, nullptr, 1, nullptr) != pdPASS)
     {
-        jpegQueue = xQueueCreate(1, sizeof(CapturedJpeg *));
-        if (!jpegQueue || xTaskCreatePinnedToCore(captureTask, "capture", 8192, nullptr, 1, nullptr, 1) != pdPASS)
-        {
-            kameraSiap = false;
-            Serial.println("[CAMERA] Capture task unavailable");
-        }
-        else if (xTaskCreatePinnedToCore(streamTask, "stream", 8192, nullptr, 1, nullptr, 0) != pdPASS)
-        {
-            Serial.println("[LIVE] Stream task unavailable; doorbell photos enabled");
-        }
+        Serial.println("[NETWORK] Gagal membuat task");
     }
-
-    if (xTaskCreate(heartbeatTask, "heartbeat", 8192, nullptr, 1, nullptr) != pdPASS)
+    else if (kameraSiap && photoUploads && photoRequests)
     {
-        Serial.println("[HEARTBEAT] Gagal membuat task");
+        photosReady = xTaskCreate(photoTask, "doorbell-photo", 8192, nullptr, 2, nullptr) == pdPASS;
     }
+    if (!photosReady) Serial.println("[CAPTURE] Task foto tidak tersedia");
 
     Serial.println("============================");
     Serial.println("SMARTBELL SIAP DIGUNAKAN!");
@@ -1487,8 +1534,6 @@ void setup()
 
 void loop()
 {
-    // Membaca tombol bel.
     bacaButton();
-
-    delay(1);
+    delay(5);
 }
